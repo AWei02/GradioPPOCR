@@ -5,6 +5,7 @@ locally; uploaded PDFs and generated files stay on the machine running Gradio.
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -82,25 +83,6 @@ def pdf_page_image(pdf_path: str, page_no: int, zoom: float = 1.8) -> Image.Imag
         page = doc.load_page(max(0, min(page_no - 1, len(doc) - 1)))
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
         return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-    finally:
-        doc.close()
-
-
-def preview_pdf_pages(pdf_path: str | None) -> list[tuple[Image.Image, str]]:
-    """Render every page of a PDF for the Gallery preview."""
-    if not pdf_path:
-        raise gr.Error("请先选择或生成 PDF，再点击预览。")
-
-    doc = fitz.open(pdf_path)
-    try:
-        if not len(doc):
-            raise gr.Error("该 PDF 没有可预览的页面。")
-        previews: list[tuple[Image.Image, str]] = []
-        for page_no, page in enumerate(doc, start=1):
-            pix = page.get_pixmap(matrix=fitz.Matrix(1.2, 1.2), alpha=False)
-            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            previews.append((image, f"第 {page_no} 页"))
-        return previews
     finally:
         doc.close()
 
@@ -215,6 +197,17 @@ PAGE_SCOPE_LABELS = {
     "to_current": "当前页前通用",
     "current": "仅当前页",
 }
+CSV_CONFIG_COLUMNS = [
+    "page",
+    "page_scope",
+    "cell",
+    "x0",
+    "y0",
+    "x1",
+    "y1",
+    "image_width",
+    "image_height",
+]
 
 
 def scope_applies(item: dict, target_page: int) -> bool:
@@ -229,23 +222,54 @@ def scope_applies(item: dict, target_page: int) -> bool:
     return target_page == source_page
 
 
-def annotation_html(pdf_path: str, page_no: int) -> str:
+def applicable_config(config: list[dict] | None, page_no: int) -> list[dict]:
+    """Return only the saved boxes whose page scope includes ``page_no``."""
+    return [item for item in (config or []) if scope_applies(item, page_no)]
+
+
+def annotation_html(
+    pdf_path: str,
+    page_no: int,
+    config: list[dict] | None = None,
+    show_saved_boxes: bool = False,
+) -> str:
     """Render one PDF page as a simple browser-native rectangle selector."""
     image = pdf_page_image(pdf_path, page_no)
     buffer = BytesIO()
     image.save(buffer, format="PNG", optimize=True)
     encoded = b64encode(buffer.getvalue()).decode("ascii")
+    saved_boxes = ""
+    if show_saved_boxes:
+        for item in applicable_config(config, page_no):
+            x0, y0, x1, y1 = item["bbox"]
+            width, height = item["image_size"]
+            saved_boxes += (
+                '<div class="pdf-saved-box" title="{cell}" style="'
+                'left:{left:.6f}%;top:{top:.6f}%;width:{box_width:.6f}%;height:{box_height:.6f}%;">'
+                '<span>{cell}</span></div>'
+            ).format(
+                cell=escape(str(item["cell"])),
+                left=100 * x0 / width,
+                top=100 * y0 / height,
+                box_width=100 * (x1 - x0) / width,
+                box_height=100 * (y1 - y0) / height,
+            )
     return f'''<div class="pdf-cropper">
   <div class="pdf-cropper-stage">
     <img alt="PDF page {page_no}" src="data:image/png;base64,{encoded}">
     <canvas aria-label="Drag to select one Excel cell"></canvas>
     <div class="pdf-cropper-selection" aria-hidden="true"></div>
+    {saved_boxes}
   </div>
   <div class="pdf-cropper-tip">在 PDF 页面上按住鼠标并拖动，框选一个 Excel 单元格</div>
 </div>'''
 
 
-def load_pdf_for_annotation_v2(pdf_path: str | None):
+def load_pdf_for_annotation_v2(
+    pdf_path: str | None,
+    config: list[dict] | None = None,
+    show_saved_boxes: bool = False,
+):
     if not pdf_path:
         return "", gr.update(choices=[1], value=1), "", "请先上传 PDF。"
     doc = fitz.open(pdf_path)
@@ -254,17 +278,53 @@ def load_pdf_for_annotation_v2(pdf_path: str | None):
     finally:
         doc.close()
     return (
-        annotation_html(pdf_path, 1),
+        annotation_html(pdf_path, 1, config, show_saved_boxes),
         gr.update(choices=list(range(1, total + 1)), value=1),
         "",
         f"已载入 {total} 页。请在左侧拖动鼠标框选单元格。",
     )
 
 
-def change_annotation_page_v2(pdf_path: str | None, page_no: int):
+def change_annotation_page_v2(
+    pdf_path: str | None,
+    page_no: int,
+    config: list[dict] | None,
+    show_saved_boxes: bool,
+):
     if not pdf_path:
         return "", ""
-    return annotation_html(pdf_path, int(page_no)), ""
+    return annotation_html(pdf_path, int(page_no), config, show_saved_boxes), ""
+
+
+def render_annotation_boxes(
+    pdf_path: str | None,
+    page_no: int,
+    config: list[dict] | None,
+    show_saved_boxes: bool,
+):
+    if not pdf_path:
+        return ""
+    return annotation_html(pdf_path, int(page_no), config, show_saved_boxes)
+
+
+def toggle_annotation_boxes(
+    pdf_path: str | None,
+    page_no: int,
+    config: list[dict] | None,
+    show_saved_boxes: bool,
+):
+    if not pdf_path:
+        return "", False, gr.update(value="显示当前页已标注框"), "请先上传 PDF 示例。"
+    new_value = not show_saved_boxes
+    label = "隐藏当前页已标注框" if new_value else "显示当前页已标注框"
+    count = len(applicable_config(config, int(page_no)))
+    status = f"已显示当前页生效的 {count} 个标注框。" if new_value else "已隐藏当前页标注框。"
+    return (
+        annotation_html(pdf_path, int(page_no), config, new_value),
+        new_value,
+        gr.update(value=label),
+        status,
+    )
 
 
 def parse_bbox(value: str | None, image_size: tuple[int, int]) -> tuple[int, int, int, int]:
@@ -286,9 +346,28 @@ def append_cell_config_v2(
     bbox_value: str | None,
     cell: str,
     config: list[dict] | None,
+    show_saved_boxes: bool,
 ):
     if not pdf_path:
         raise gr.Error("请先上传 PDF 示例。")
+    # Empty fields are a normal incomplete form state, not an application
+    # error.  Keep the user's current inputs visible and explain what is
+    # needed in the status area.
+    missing_fields = []
+    if not (bbox_value or "").strip():
+        missing_fields.append("当前框坐标")
+    if not (cell or "").strip():
+        missing_fields.append("Excel 单元格")
+    if missing_fields:
+        config = list(config or [])
+        return (
+            config,
+            config_table_update(config),
+            gr.skip(),
+            bbox_value or "",
+            cell or "",
+            f"请补充{'、'.join(missing_fields)}后再导入此框。",
+        )
     cell = (cell or "").strip().upper()
     if not CELL_RE.fullmatch(cell):
         raise gr.Error("单元格格式应为 A1、B12、AA3 这类 Excel 坐标。")
@@ -308,7 +387,7 @@ def append_cell_config_v2(
     return (
         config,
         config_table_update(config),
-        annotation_html(pdf_path, int(page_no)),
+        annotation_html(pdf_path, int(page_no), config, show_saved_boxes),
         "",
         "",
         f"已导入 {cell}（{PAGE_SCOPE_LABELS.get(page_scope, '仅当前页')}）；目前共 {len(config)} 个单元格。",
@@ -380,15 +459,32 @@ def save_config_table(table: list[list[Any]] | None, config: list[dict] | None):
     return updated, config_table_update(updated), f"已保存 {len(updated)} 行框选修改。"
 
 
-def delete_config_row(row_number: float | None, config: list[dict] | None):
+def delete_config_row(row_numbers: str | None, config: list[dict] | None):
     config = list(config or [])
-    if row_number is None:
-        raise gr.Error("请输入要删除的行号。")
-    index = int(row_number) - 1
-    if not 0 <= index < len(config):
+    raw_numbers = (row_numbers or "").strip()
+    if not raw_numbers:
+        raise gr.Error("请输入要删除的行号，可用逗号分隔多个行号。")
+
+    parts = [part.strip() for part in raw_numbers.split(",")]
+    if not all(parts) or not all(part.isdigit() for part in parts):
+        raise gr.Error("删除行号请填写正整数，可用逗号分隔，例如 20,21,22。")
+    row_indexes = [int(part) - 1 for part in parts]
+    if any(index < 0 or index >= len(config) for index in row_indexes):
         raise gr.Error(f"行号应在 1 到 {len(config)} 之间。")
-    removed = config.pop(index)
-    return config, config_table_update(config), None, f"已删除第 {index + 1} 行（{removed['cell']}）。"
+
+    # Deduplicate so a repeated row number never removes an unintended row.
+    unique_indexes = sorted(set(row_indexes), reverse=True)
+    removed = [(index + 1, config[index]["cell"]) for index in unique_indexes]
+    for index in unique_indexes:
+        config.pop(index)
+    removed.reverse()
+    removed_rows = ", ".join(str(index) for index, _ in removed)
+    return (
+        config,
+        config_table_update(config),
+        "",
+        f"已删除 {len(removed)} 条数据：第 {removed_rows} 行。",
+    )
 
 
 def append_cell_config(editor_value: Any, cell: str, page_no: int, config: list[dict] | None):
@@ -407,30 +503,81 @@ def append_cell_config(editor_value: Any, cell: str, page_no: int, config: list[
     return config, shown, cleared_editor, "", f"已导入 {cell}；目前共 {len(config)} 个单元格。"
 
 
-def export_config(config: list[dict] | None) -> str:
+def export_config_csv(config: list[dict] | None) -> str:
     if not config:
         raise gr.Error("没有可导出的框选配置。")
-    path = _output_file("ocr_cells", ".json")
-    Path(path).write_text(json.dumps({"version": 1, "cells": config}, ensure_ascii=False, indent=2), encoding="utf-8")
+    path = _output_file("ocr_cells", ".csv")
+    with Path(path).open("w", encoding="utf-8-sig", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=CSV_CONFIG_COLUMNS)
+        writer.writeheader()
+        for item in config:
+            x0, y0, x1, y1 = item["bbox"]
+            image_width, image_height = item["image_size"]
+            writer.writerow(
+                {
+                    "page": item["page"],
+                    "page_scope": item.get("page_scope", "current"),
+                    "cell": item["cell"],
+                    "x0": x0,
+                    "y0": y0,
+                    "x1": x1,
+                    "y1": y1,
+                    "image_width": image_width,
+                    "image_height": image_height,
+                }
+            )
     return path
 
 
-def parse_config(config_file: str | None) -> tuple[list[dict], str]:
+def parse_config_csv(config_file: str | None) -> tuple[list[dict], str]:
     if not config_file:
-        raise gr.Error("请选择 JSON 配置文件。")
+        raise gr.Error("请选择 CSV 配置文件。")
     try:
-        payload = json.loads(Path(config_file).read_text(encoding="utf-8-sig"))
-        cells = payload["cells"] if isinstance(payload, dict) else payload
-        if not isinstance(cells, list):
-            raise ValueError("cells 必须是数组")
-        for item in cells:
-            if not CELL_RE.fullmatch(str(item.get("cell", ""))):
-                raise ValueError("包含无效单元格坐标")
-            if len(item.get("bbox", [])) != 4:
-                raise ValueError("每项必须包含 4 个 bbox 坐标")
+        with Path(config_file).open("r", encoding="utf-8-sig", newline="") as file:
+            reader = csv.DictReader(file)
+            if reader.fieldnames is None:
+                raise ValueError("CSV 缺少表头")
+            missing_columns = [column for column in CSV_CONFIG_COLUMNS if column not in reader.fieldnames]
+            if missing_columns:
+                raise ValueError(f"CSV 缺少列：{', '.join(missing_columns)}")
+
+            cells: list[dict] = []
+            for row_number, row in enumerate(reader, start=2):
+                try:
+                    cell = str(row["cell"] or "").strip().upper()
+                    if not CELL_RE.fullmatch(cell):
+                        raise ValueError("Excel 单元格无效")
+                    page_scope = str(row["page_scope"] or "").strip()
+                    if page_scope not in PAGE_SCOPE_LABELS:
+                        raise ValueError("页码适用范围无效")
+                    page = int(str(row["page"] or "").strip())
+                    bbox = [int(str(row[column] or "").strip()) for column in ("x0", "y0", "x1", "y1")]
+                    image_size = [int(str(row[column] or "").strip()) for column in ("image_width", "image_height")]
+                    if page < 1 or min(image_size) < 1:
+                        raise ValueError("页码和图像尺寸必须为正整数")
+                    if bbox[2] - bbox[0] < 8 or bbox[3] - bbox[1] < 8:
+                        raise ValueError("坐标框无效或过小")
+                    cells.append(
+                        {
+                            "page": page,
+                            "page_scope": page_scope,
+                            "cell": cell,
+                            "bbox": bbox,
+                            "image_size": image_size,
+                        }
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"第 {row_number} 行：{exc}") from exc
+        if not cells:
+            raise ValueError("CSV 没有框选数据")
         return cells, f"已读取 {len(cells)} 个框。"
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        raise gr.Error(f"JSON 配置无效：{exc}") from exc
+    except (OSError, ValueError, csv.Error) as exc:
+        raise gr.Error(f"CSV 配置无效：{exc}") from exc
+
+
+def import_config_csv(config_file: str | None):
+    cells, status = parse_config_csv(config_file)
+    return cells, config_table_update(cells), f"{status} 可直接在下方表格中修改后保存。"
 
 
 def _result_payload(result: Any) -> dict:
@@ -476,7 +623,7 @@ def _ocr_preview_image(image: Image.Image, annotations: list[tuple[tuple[int, in
 def run_config_to_excel(pdf_path: str | None, config_file: str | None, size: str, lang: str):
     if not pdf_path:
         raise gr.Error("请选择需要识别的 PDF。")
-    cells, status = parse_config(config_file)
+    cells, status = parse_config_csv(config_file)
     wb = Workbook()
     doc = fitz.open(pdf_path)
     rows: list[list[str]] = []
@@ -527,7 +674,7 @@ def run_config_to_excel(pdf_path: str | None, config_file: str | None, size: str
             )
 
         if not rows:
-            raise gr.Error("当前 JSON 配置没有与该 PDF 页码匹配的框选规则。")
+            raise gr.Error("当前 CSV 配置没有与该 PDF 页码匹配的框选规则。")
     finally:
         doc.close()
     output = _output_file(Path(pdf_path).stem + "_ocr", ".xlsx")
@@ -543,7 +690,9 @@ CSS = """
 .pdf-cropper-stage { position: relative; display: inline-block; max-width: 100%; line-height: 0; }
 .pdf-cropper img { display: block; max-width: 100%; height: auto; }
 .pdf-cropper canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
-.pdf-cropper-selection { position: absolute; display: none; box-sizing: border-box; border: 2px solid #39ff14; pointer-events: none; }
+.pdf-cropper-selection { position: absolute; display: none; box-sizing: border-box; border: 2px solid #39ff14; pointer-events: none; z-index: 3; }
+.pdf-saved-box { position: absolute; box-sizing: border-box; border: 2px solid #f97316; background: rgba(249, 115, 22, 0.08); pointer-events: none; z-index: 2; }
+.pdf-saved-box span { position: absolute; top: -20px; left: -2px; padding: 2px 5px; color: #fff; background: #ea580c; border-radius: 3px; font: 12px/14px sans-serif; white-space: nowrap; }
 .pdf-cropper-tip { padding: 8px; color: #475467; font-size: 13px; background: #f9fafb; }
 #config-table { min-height: 130px; }
 .config-table-wrap { max-height: 420px; overflow: auto; border: 1px solid #d0d5dd; border-radius: 8px; }
@@ -675,11 +824,6 @@ def build_app() -> gr.Blocks:
                 inputs=[split_input, split_start, split_end],
                 outputs=[split_download, split_status],
             )
-            split_preview_button = gr.Button("预览输入 PDF")
-            split_preview = gr.Gallery(
-                label="输入 PDF 页面预览（拆分前）", columns=3, object_fit="contain", height=620
-            )
-            split_preview_button.click(preview_pdf_pages, inputs=split_input, outputs=split_preview)
 
         with gr.Tab("PDF 合并"):
             gr.Markdown("上传多个 PDF，程序会严格按上传列表中的顺序合并。")
@@ -688,15 +832,11 @@ def build_app() -> gr.Blocks:
             merge_status = gr.Textbox(label="状态", interactive=False)
             merge_download = gr.File(label="下载合并后的 PDF")
             merge_button.click(merge_pdfs, inputs=merge_input, outputs=[merge_download, merge_status])
-            merge_preview_button = gr.Button("预览合并后的 PDF")
-            merge_preview = gr.Gallery(
-                label="合并后 PDF 页面预览", columns=3, object_fit="contain", height=620
-            )
-            merge_preview_button.click(preview_pdf_pages, inputs=merge_download, outputs=merge_preview)
 
-        with gr.Tab("手动框选配置 → JSON"):
-            gr.Markdown("上传 PDF 后切换页码。在单元格边缘画一个封闭矩形，填写 Excel 坐标（如 `A1`），再点击“导入此框”。")
+        with gr.Tab("手动框选配置 → CSV"):
+            gr.Markdown("上传 PDF 后切换页码。在单元格边缘画一个封闭矩形，填写 Excel 坐标（如 `A1`），再点击“导入此框”。也可直接导入此前导出的 CSV 并在表格中继续修改。")
             manual_config_state = gr.State([])
+            show_saved_boxes_state = gr.State(False)
             with gr.Row():
                 manual_pdf = gr.File(label="PDF 示例", file_types=[".pdf"], type="filepath")
                 manual_page = gr.Dropdown(choices=[1], value=1, label="页码")
@@ -710,6 +850,12 @@ def build_app() -> gr.Blocks:
                     value="current",
                     label="页码适用范围",
                 )
+            import_csv = gr.File(
+                label="导入 CSV 配置（可继续修改）",
+                file_types=[".csv"],
+                type="filepath",
+            )
+            toggle_boxes = gr.Button("显示当前页已标注框")
             with gr.Row():
                 editor = gr.ImageEditor(render=False,
                     # Gradio 6.20's ImageEditor crashes its Svelte component when
@@ -762,24 +908,33 @@ def build_app() -> gr.Blocks:
                     edit_bbox = gr.Textbox(label="修改后坐标框", placeholder="例如 10, 20, 180, 60", visible=False)
                     save_table = gr.Button("保存表格修改")
                     with gr.Row():
-                        delete_row = gr.Number(label="删除行号", precision=0, minimum=1, scale=1)
-                        delete_button = gr.Button("删除该行", variant="stop", scale=1)
-                    export_button = gr.Button("导出 JSON")
-                    config_download = gr.File(label="下载 JSON")
+                        delete_row = gr.Textbox(
+                            label="删除行号（可用逗号分隔）",
+                            placeholder="例如 20,21,22",
+                            scale=1,
+                        )
+                        delete_button = gr.Button("删除所选行", variant="stop", scale=1)
+                    export_button = gr.Button("导出 CSV")
+                    config_download = gr.File(label="下载 CSV")
             manual_status = gr.Textbox(label="状态", interactive=False)
             manual_pdf.change(
                 load_pdf_for_annotation_v2,
-                inputs=manual_pdf,
+                inputs=[manual_pdf, manual_config_state, show_saved_boxes_state],
                 outputs=[annotator, manual_page, bbox_input, manual_status],
             )
             manual_page.change(
                 change_annotation_page_v2,
-                inputs=[manual_pdf, manual_page],
+                inputs=[manual_pdf, manual_page, manual_config_state, show_saved_boxes_state],
                 outputs=[annotator, bbox_input],
+            )
+            toggle_boxes.click(
+                toggle_annotation_boxes,
+                inputs=[manual_pdf, manual_page, manual_config_state, show_saved_boxes_state],
+                outputs=[annotator, show_saved_boxes_state, toggle_boxes, manual_status],
             )
             import_event = import_box.click(
                 append_cell_config_v2,
-                inputs=[manual_pdf, manual_page, manual_page_scope, bbox_input, cell_input, manual_config_state],
+                inputs=[manual_pdf, manual_page, manual_page_scope, bbox_input, cell_input, manual_config_state, show_saved_boxes_state],
                 outputs=[manual_config_state, config_table, annotator, bbox_input, cell_input, manual_status],
             )
             import_event.then(
@@ -788,23 +943,43 @@ def build_app() -> gr.Blocks:
                 outputs=None,
                 js="() => { setTimeout(() => window.dispatchEvent(new Event('resize')), 80); }",
             )
-            save_table.click(
+            save_event = save_table.click(
                 save_config_table,
                 inputs=[config_table, manual_config_state],
                 outputs=[manual_config_state, config_table, manual_status],
             )
-            delete_button.click(
+            save_event.then(
+                render_annotation_boxes,
+                inputs=[manual_pdf, manual_page, manual_config_state, show_saved_boxes_state],
+                outputs=annotator,
+            )
+            delete_event = delete_button.click(
                 delete_config_row,
                 inputs=[delete_row, manual_config_state],
                 outputs=[manual_config_state, config_table, delete_row, manual_status],
             )
-            export_button.click(export_config, inputs=manual_config_state, outputs=config_download)
+            delete_event.then(
+                render_annotation_boxes,
+                inputs=[manual_pdf, manual_page, manual_config_state, show_saved_boxes_state],
+                outputs=annotator,
+            )
+            import_csv_event = import_csv.change(
+                import_config_csv,
+                inputs=import_csv,
+                outputs=[manual_config_state, config_table, manual_status],
+            )
+            import_csv_event.then(
+                render_annotation_boxes,
+                inputs=[manual_pdf, manual_page, manual_config_state, show_saved_boxes_state],
+                outputs=annotator,
+            )
+            export_button.click(export_config_csv, inputs=manual_config_state, outputs=config_download)
 
-        with gr.Tab("JSON 配置 → Excel"):
-            gr.Markdown("上传原 PDF 和上一步导出的 JSON。程序逐框 OCR，并将文本写入指定的 Excel 单元格。")
+        with gr.Tab("CSV 配置 → Excel"):
+            gr.Markdown("上传原 PDF 和上一步导出的 CSV。程序逐框 OCR，并将文本写入指定的 Excel 单元格。")
             with gr.Row():
                 run_pdf = gr.File(label="PDF 文档", file_types=[".pdf"], type="filepath")
-                run_json = gr.File(label="JSON 配置", file_types=[".json"], type="filepath")
+                run_csv = gr.File(label="CSV 配置", file_types=[".csv"], type="filepath")
             with gr.Row():
                 model_size = gr.Radio(["tiny", "small", "medium"], value="small", label="PP-OCRv6 模型")
                 language = gr.Dropdown(["ch", "en", "japan", "korean"], value="ch", label="识别语言")
@@ -820,7 +995,7 @@ def build_app() -> gr.Blocks:
             )
             run_button.click(
                 run_config_to_excel,
-                inputs=[run_pdf, run_json, model_size, language],
+                inputs=[run_pdf, run_csv, model_size, language],
                 outputs=[excel_download, result_table, ocr_preview, run_status],
             )
     return demo
